@@ -8,11 +8,16 @@ lead-time slider along the bottom.
 Run with:  streamlit run app.py
 """
 
+import io
 import time
 from datetime import datetime, timedelta, timezone
 
 import altair as alt
 import folium
+import matplotlib
+
+matplotlib.use("Agg")  # no GUI needed, charts are rendered to memory
+import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import requests
@@ -146,6 +151,7 @@ def fetch_weather_for_grids(grid_coords: list[tuple[float, float]]) -> dict:
                 "obs_time": data["current_weather"]["time"],
                 "hourly_times": data["hourly"]["time"][:24],
                 "hourly_speeds": data["hourly"]["windspeed_10m"][:24],
+                "hourly_all_speeds": data["hourly"]["windspeed_10m"],
                 "daily_times": data["daily"]["time"],
                 "daily_max": data["daily"]["windspeed_10m_max"],
                 "daily_dir": data["daily"]["winddirection_10m_dominant"],
@@ -522,77 +528,465 @@ else:
     st.dataframe(danger_df[cols], use_container_width=True)
 
 # ===========================================================
-# STEP 8 — PDF report + CSV download
+# STEP 8 — Rich PDF report (charts, averages, 7-day outlook) + CSV download
 # ===========================================================
-def generate_pdf_report(df: pd.DataFrame, day_label: str, precincts_filter, status_filter) -> bytes:
-    pdf = FPDF()
-    pdf.add_page()
-    pdf.set_font("Helvetica", "B", 18)
-    pdf.set_text_color(20, 40, 70)
-    pdf.cell(0, 12, "Putrajaya Tree Wind Risk Report", ln=True)
+NAVY = (11, 18, 32)
+ACCENT_RGB = (34, 184, 224)
+GREY = (110, 125, 145)
+RGB_STATUS = {"SAFE": (31, 184, 90), "AT RISK": (242, 194, 0), "DANGER": (229, 57, 58)}
+CRIT_COL = "Critical Wind Speed [kmh]"
 
-    pdf.set_font("Helvetica", "", 11)
-    pdf.set_text_color(0, 0, 0)
-    pdf.cell(0, 8, f"Generated: {now_my().strftime('%Y-%m-%d %H:%M')} MYT", ln=True)
-    pdf.cell(0, 8, f"Conditions shown for: {day_label}", ln=True)
-    if precincts_filter:
-        pdf.cell(0, 8, f"Precinct filter: {', '.join(map(str, precincts_filter))}", ln=True)
-    pdf.cell(0, 8, f"Status filter: {', '.join(status_filter)}", ln=True)
-    pdf.ln(4)
 
-    pdf.set_font("Helvetica", "B", 13)
-    pdf.cell(0, 10, "Summary", ln=True)
-    pdf.set_font("Helvetica", "", 11)
-    pdf.cell(0, 8, f"Total Trees: {len(df)}", ln=True)
-    pdf.set_text_color(0, 130, 0)
-    pdf.cell(0, 8, f"Safe: {int((df['Status'] == 'SAFE').sum())}", ln=True)
-    pdf.set_text_color(180, 140, 0)
-    pdf.cell(0, 8, f"At Risk: {int((df['Status'] == 'AT RISK').sum())}", ln=True)
-    pdf.set_text_color(200, 30, 30)
-    pdf.cell(0, 8, f"Danger: {int((df['Status'] == 'DANGER').sum())}", ln=True)
-    pdf.set_text_color(0, 0, 0)
-    pdf.ln(4)
+def pdf_safe(text) -> str:
+    """Built-in PDF fonts only support latin-1, so swap or replace anything else."""
+    s = str(text)
+    for a, b in {"≥": ">=", "≤": "<=", "–": "-", "—": "-", "·": "-", "’": "'", "“": '"', "”": '"'}.items():
+        s = s.replace(a, b)
+    return s.encode("latin-1", "replace").decode("latin-1")
 
-    danger_trees = df[df["Status"] == "DANGER"]
-    pdf.set_font("Helvetica", "B", 13)
-    pdf.cell(0, 10, "Trees in Danger", ln=True)
-    if danger_trees.empty:
-        pdf.set_font("Helvetica", "", 11)
-        pdf.cell(0, 8, "None - no trees are in the danger zone.", ln=True)
+
+def fmt_num(v, digits=1, suffix=""):
+    try:
+        if v is None or pd.isna(v):
+            return "N/A"
+        return f"{float(v):.{digits}f}{suffix}"
+    except (TypeError, ValueError):
+        return "N/A"
+
+
+def weighted_day_means(scope_df: pd.DataFrame, weather_lookup: dict, n_days: int) -> list:
+    """Tree-weighted average of the 24 hourly wind values of each day (index 0 = today)."""
+    counts = scope_df.groupby(["grid_lat", "grid_lon"]).size()
+    num = np.zeros(n_days)
+    den = np.zeros(n_days)
+    for key, n in counts.items():
+        w = weather_lookup.get(key)
+        if not w:
+            continue
+        arr = np.array(w.get("hourly_all_speeds", []), dtype=float)
+        for i in range(n_days):
+            seg = arr[24 * i: 24 * (i + 1)]
+            if seg.size and not np.all(np.isnan(seg)):
+                num[i] += np.nanmean(seg) * n
+                den[i] += n
+    return [num[i] / den[i] if den[i] else float("nan") for i in range(n_days)]
+
+
+def status_counts_for_day(scope_df: pd.DataFrame, i: int) -> dict:
+    w = scope_df[f"wind_{i}"].to_numpy(dtype=float)
+    c = scope_df[CRIT_COL].to_numpy(dtype=float)
+    valid = ~np.isnan(w)
+    danger = int(((w >= c) & valid).sum())
+    risk = int(((w >= YELLOW_THRESHOLD_RATIO * c) & (w < c) & valid).sum())
+    return {"SAFE": int(valid.sum()) - danger - risk, "AT RISK": risk, "DANGER": danger}
+
+
+# ---------------- charts (matplotlib -> PNG in memory) ----------------
+def _png(fig) -> io.BytesIO:
+    buf = io.BytesIO()
+    fig.savefig(buf, format="png", dpi=170, facecolor="white")
+    plt.close(fig)
+    buf.seek(0)
+    return buf
+
+
+def chart_status_donut(counts: dict, title: str) -> io.BytesIO:
+    fig, ax = plt.subplots(figsize=(4.6, 3.0))
+    total = sum(counts.values())
+    if total == 0:
+        ax.text(0.5, 0.5, "No trees in scope", ha="center", va="center")
+        ax.axis("off")
     else:
-        show_cols = [c for c in ["Tree ID", "Precint", "Critical Wind Speed [kmh]",
-                                  "Display Wind Speed (kmh)"] if c in danger_trees.columns]
-        widths = [30, 30, 55, 55][: len(show_cols)]
-        pdf.set_font("Helvetica", "B", 10)
-        pdf.set_fill_color(225, 232, 242)
-        for c, wd in zip(show_cols, widths):
-            pdf.cell(wd, 8, str(c), border=1, fill=True)
-        pdf.ln()
-        pdf.set_font("Helvetica", "", 9)
-        max_rows = 60
-        for _, r in danger_trees.head(max_rows).iterrows():
-            for c, wd in zip(show_cols, widths):
-                v = r[c]
-                pdf.cell(wd, 7, f"{v:.1f}" if isinstance(v, float) else str(v), border=1)
+        order = ["SAFE", "AT RISK", "DANGER"]
+        wedges, _ = ax.pie(
+            [counts[k] for k in order],
+            colors=[STATUS_COLORS[k] for k in order],
+            startangle=90, counterclock=False,
+            wedgeprops=dict(width=0.38, edgecolor="white"),
+        )
+        ax.text(0, 0, f"{total:,}\ntrees", ha="center", va="center", fontsize=11, fontweight="bold")
+        fig.legend(
+            wedges,
+            [f"{k.title()}: {counts[k]:,} ({counts[k] / total * 100:.1f}%)" for k in order],
+            loc="lower center", ncol=3, frameon=False, fontsize=7.5,
+        )
+    ax.set_title(title, fontsize=10, fontweight="bold")
+    fig.subplots_adjust(bottom=0.17, top=0.88)
+    return _png(fig)
+
+
+def chart_precincts(scope_df: pd.DataFrame, title: str) -> io.BytesIO:
+    fig, ax = plt.subplots(figsize=(4.6, 3.0))
+    risk = scope_df[scope_df["Status"] != "SAFE"]
+    if risk.empty:
+        ax.text(0.5, 0.5, "No at-risk or danger trees\nfor this day", ha="center", va="center",
+                fontsize=10, color="#44546a")
+        ax.axis("off")
+    else:
+        pv = (
+            risk.assign(P=risk["Precint"].fillna("Unknown"))
+            .groupby(["P", "Status"]).size().unstack(fill_value=0)
+        )
+        for c in ["AT RISK", "DANGER"]:
+            if c not in pv.columns:
+                pv[c] = 0
+        pv["tot"] = pv["AT RISK"] + pv["DANGER"]
+        pv = pv.sort_values("tot", ascending=True).tail(8)
+        ax.barh(pv.index, pv["AT RISK"], color=STATUS_COLORS["AT RISK"], label="At risk")
+        ax.barh(pv.index, pv["DANGER"], left=pv["AT RISK"], color=STATUS_COLORS["DANGER"], label="Danger")
+        ax.legend(frameon=False, fontsize=7.5, loc="lower right")
+        ax.tick_params(labelsize=7.5)
+        ax.spines[["top", "right"]].set_visible(False)
+        ax.set_xlabel("Trees", fontsize=8)
+    ax.set_title(title, fontsize=10, fontweight="bold")
+    fig.tight_layout()
+    return _png(fig)
+
+
+def chart_outlook(labels, avg_vals, peak_vals, weak_limit) -> io.BytesIO:
+    fig, ax = plt.subplots(figsize=(4.6, 3.0))
+    x = np.arange(len(labels))
+    ax.bar(x, avg_vals, color=ACCENT, alpha=0.85, label="Average wind")
+    ax.plot(x, peak_vals, color="#12203a", marker="o", linewidth=1.6, markersize=4, label="Peak wind")
+    ax.axhline(weak_limit, color="#e5393a", linestyle="--", linewidth=1.2,
+               label=f"Weakest 5% of trees ({weak_limit:.0f} km/h)")
+    top = np.nanmax(np.array(list(peak_vals) + [weak_limit], dtype=float))
+    ax.set_ylim(0, top * 1.45)
+    ax.set_xticks(x)
+    ax.set_xticklabels(labels, rotation=35, ha="right", fontsize=7)
+    ax.tick_params(axis="y", labelsize=7.5)
+    ax.set_ylabel("km/h", fontsize=8)
+    ax.legend(frameon=False, fontsize=6.5, loc="upper left", ncol=1)
+    ax.spines[["top", "right"]].set_visible(False)
+    ax.set_title("Wind outlook (Now + 6 days)", fontsize=10, fontweight="bold")
+    fig.tight_layout()
+    return _png(fig)
+
+
+def chart_counts(labels, risk_counts, danger_counts) -> io.BytesIO:
+    fig, ax = plt.subplots(figsize=(4.6, 3.0))
+    x = np.arange(len(labels))
+    ax.bar(x, risk_counts, color=STATUS_COLORS["AT RISK"], label="At risk")
+    ax.bar(x, danger_counts, bottom=risk_counts, color=STATUS_COLORS["DANGER"], label="Danger")
+    if sum(risk_counts) + sum(danger_counts) == 0:
+        ax.set_ylim(0, 1)
+        ax.text(0.5, 0.5, "No trees at risk or in danger\nin the 7-day outlook",
+                transform=ax.transAxes, ha="center", va="center", fontsize=9.5, color="#44546a")
+    ax.set_xticks(x)
+    ax.set_xticklabels(labels, rotation=35, ha="right", fontsize=7)
+    ax.tick_params(axis="y", labelsize=7.5)
+    ax.set_ylabel("Trees", fontsize=8)
+    ax.legend(frameon=False, fontsize=7, loc="upper left")
+    ax.spines[["top", "right"]].set_visible(False)
+    ax.set_title("Trees at risk / in danger per day", fontsize=10, fontweight="bold")
+    fig.tight_layout()
+    return _png(fig)
+
+
+# ---------------- the PDF itself ----------------
+class ReportPDF(FPDF):
+    def footer(self):
+        self.set_y(-12)
+        self.set_font("Helvetica", "I", 8)
+        self.set_text_color(*GREY)
+        self.cell(0, 8, f"Putrajaya Smart Tree Management - Wind Risk Report - Page {self.page_no()}/{{nb}}",
+                  align="C")
+
+
+def build_pdf_report(scope_df, weather_lookup, day_labels, selected_idx, precincts_filter, search_id) -> bytes:
+    sel_label = day_labels[selected_idx]
+    n_days = len(day_labels)
+    total = len(scope_df)
+
+    # ----- numbers -----
+    counts_sel = status_counts_for_day(scope_df, selected_idx)
+    per_day = [status_counts_for_day(scope_df, i) for i in range(n_days)]
+    day_means = weighted_day_means(scope_df, weather_lookup, n_days)
+    live_avg = float(np.nanmean(scope_df["wind_0"]))
+    avg_series = [live_avg] + day_means[1:]
+    peak_series = [float(np.nanmax(scope_df[f"wind_{i}"])) for i in range(n_days)]
+    avg_sel = float(np.nanmean(scope_df[f"wind_{selected_idx}"]))
+    peak_sel = peak_series[selected_idx]
+    weak_limit = float(np.percentile(scope_df[CRIT_COL].to_numpy(dtype=float), 5))
+
+    ranked = scope_df.assign(_ratio=scope_df[f"wind_{selected_idx}"] / scope_df[CRIT_COL]).sort_values(
+        "_ratio", ascending=False
+    )
+    closest = ranked.iloc[0]
+
+    # ----- key findings text -----
+    findings = [
+        f"For {sel_label}: {counts_sel['SAFE']:,} of {total:,} trees are SAFE "
+        f"({counts_sel['SAFE'] / total * 100:.1f}%), {counts_sel['AT RISK']:,} are AT RISK and "
+        f"{counts_sel['DANGER']:,} are in DANGER.",
+        f"Average wind speed is {avg_sel:.1f} km/h with a peak of {peak_sel:.1f} km/h"
+        + (" (live reading)." if selected_idx == 0 else " (forecast daily maximum)."),
+    ]
+    if day_means[selected_idx] == day_means[selected_idx]:  # not NaN
+        findings.append(f"The average over the 24 hours of {sel_label} is {day_means[selected_idx]:.1f} km/h.")
+    flagged = [per_day[i]["AT RISK"] + per_day[i]["DANGER"] for i in range(n_days)]
+    if max(flagged) == 0:
+        findings.append("No trees are projected to reach AT RISK or DANGER levels during the 7-day outlook.")
+    else:
+        worst = int(np.argmax(flagged))
+        findings.append(
+            f"Highest-risk day in the outlook: {day_labels[worst]} "
+            f"({per_day[worst]['AT RISK']:,} at risk, {per_day[worst]['DANGER']:,} in danger)."
+        )
+    windiest = 1 + int(np.nanargmax(peak_series[1:])) if n_days > 1 else 0
+    findings.append(f"Windiest forecast day: {day_labels[windiest]} (peak {peak_series[windiest]:.1f} km/h).")
+    findings.append(
+        f"Closest tree to its limit: Tree {closest['Tree ID']} at {closest['_ratio'] * 100:.0f}% of its "
+        f"{closest[CRIT_COL]:.0f} km/h critical speed."
+    )
+    flagged_now = scope_df[scope_df["Status"] != "SAFE"]
+    if not flagged_now.empty:
+        top_p = flagged_now["Precint"].fillna("Unknown").value_counts().idxmax()
+        findings.append(f"Precinct with the most flagged trees on {sel_label}: {top_p}.")
+
+    # ----- PDF scaffolding -----
+    pdf = ReportPDF()
+    pdf.alias_nb_pages()
+    pdf.set_margins(10, 10, 10)
+    pdf.set_auto_page_break(True, margin=16)
+    pdf.add_page()
+
+    def ensure(h):
+        if pdf.get_y() + h > pdf.h - 18:
+            pdf.add_page()
+
+    def h2(text):
+        ensure(16)
+        pdf.ln(3)
+        pdf.set_font("Helvetica", "B", 12)
+        pdf.set_text_color(*NAVY)
+        pdf.cell(0, 7, pdf_safe(text), new_x="LMARGIN", new_y="NEXT")
+        pdf.set_draw_color(*ACCENT_RGB)
+        pdf.set_line_width(0.5)
+        y = pdf.get_y()
+        pdf.line(10, y, 200, y)
+        pdf.ln(2.5)
+
+    def kpi_row(items):
+        ensure(24)
+        n = len(items)
+        gap = 3
+        w = (190 - gap * (n - 1)) / n
+        y0 = pdf.get_y()
+        for i, (label, value, sub, color) in enumerate(items):
+            x = 10 + i * (w + gap)
+            pdf.set_fill_color(244, 247, 251)
+            pdf.set_draw_color(220, 228, 238)
+            pdf.set_line_width(0.2)
+            pdf.rect(x, y0, w, 19, "DF")
+            pdf.set_fill_color(*color)
+            pdf.rect(x, y0, 1.6, 19, "F")
+            pdf.set_xy(x + 3, y0 + 1.5)
+            pdf.set_font("Helvetica", "", 7)
+            pdf.set_text_color(*GREY)
+            pdf.cell(w - 4, 4, pdf_safe(label.upper()))
+            pdf.set_xy(x + 3, y0 + 6)
+            pdf.set_font("Helvetica", "B", 13)
+            pdf.set_text_color(*NAVY)
+            pdf.cell(w - 4, 7, pdf_safe(value))
+            pdf.set_xy(x + 3, y0 + 13.5)
+            pdf.set_font("Helvetica", "", 7)
+            pdf.set_text_color(*GREY)
+            pdf.cell(w - 4, 4, pdf_safe(sub))
+        pdf.set_y(y0 + 22)
+
+    def table(headers, rows, widths, status_col=None):
+        def header():
+            pdf.set_font("Helvetica", "B", 8)
+            pdf.set_fill_color(*NAVY)
+            pdf.set_text_color(255, 255, 255)
+            for h, wd in zip(headers, widths):
+                pdf.cell(wd, 7, pdf_safe(h), border=0, fill=True, align="C")
             pdf.ln()
-        if len(danger_trees) > max_rows:
-            pdf.ln(2)
-            pdf.set_font("Helvetica", "I", 9)
-            pdf.cell(0, 8, f"...and {len(danger_trees) - max_rows} more. See the CSV for the full list.", ln=True)
+
+        ensure(20)
+        header()
+        pdf.set_font("Helvetica", "", 8)
+        for r_i, row in enumerate(rows):
+            if pdf.get_y() + 6.5 > pdf.h - 18:
+                pdf.add_page()
+                header()
+                pdf.set_font("Helvetica", "", 8)
+            pdf.set_fill_color(*((247, 249, 252) if r_i % 2 == 0 else (255, 255, 255)))
+            for c_i, (val, wd) in enumerate(zip(row, widths)):
+                if status_col is not None and c_i == status_col and str(val) in RGB_STATUS:
+                    pdf.set_text_color(*RGB_STATUS[str(val)])
+                    pdf.set_font("Helvetica", "B", 8)
+                else:
+                    pdf.set_text_color(30, 40, 55)
+                    pdf.set_font("Helvetica", "", 8)
+                pdf.cell(wd, 6.5, pdf_safe(val), border=0, fill=True, align="C" if c_i != 2 else "L")
+            pdf.ln()
+        pdf.ln(2)
+
+    def two_images(left, right):
+        ensure(64)
+        y = pdf.get_y()
+        pdf.image(left, x=10, y=y, w=93)
+        pdf.image(right, x=107, y=y, w=93)
+        pdf.set_y(y + 62)
+
+    # ----- banner -----
+    pdf.set_fill_color(*NAVY)
+    pdf.rect(0, 0, 210, 30, "F")
+    pdf.set_xy(10, 8)
+    pdf.set_font("Helvetica", "B", 19)
+    pdf.set_text_color(255, 255, 255)
+    pdf.cell(0, 9, "Putrajaya Tree Wind Risk Report", new_x="LMARGIN", new_y="NEXT")
+    pdf.set_x(10)
+    pdf.set_font("Helvetica", "", 9.5)
+    pdf.set_text_color(*ACCENT_RGB)
+    pdf.cell(0, 6, pdf_safe(
+        f"Conditions shown for: {sel_label}   |   Generated {now_my().strftime('%d %b %Y, %H:%M')} MYT"
+    ))
+    pdf.set_y(34)
+
+    scope_txt = "All precincts" if not precincts_filter else "Precincts: " + ", ".join(map(str, precincts_filter))
+    if search_id:
+        scope_txt += f"   |   Tree ID search: {search_id}"
+    pdf.set_font("Helvetica", "I", 8.5)
+    pdf.set_text_color(*GREY)
+    pdf.cell(0, 5, pdf_safe(f"Scope: {scope_txt}   |   Trees analysed: {total:,}"), new_x="LMARGIN", new_y="NEXT")
+
+    # ----- 1. summary -----
+    h2("1. Executive summary")
+    pct = lambda n: f"{n / total * 100:.1f}% of trees"
+    kpi_row([
+        ("Total trees", f"{total:,}", "in report scope", ACCENT_RGB),
+        ("Safe", f"{counts_sel['SAFE']:,}", pct(counts_sel["SAFE"]), RGB_STATUS["SAFE"]),
+        ("At risk", f"{counts_sel['AT RISK']:,}", pct(counts_sel["AT RISK"]), RGB_STATUS["AT RISK"]),
+        ("Danger", f"{counts_sel['DANGER']:,}", pct(counts_sel["DANGER"]), RGB_STATUS["DANGER"]),
+    ])
+    kpi_row([
+        ("Avg wind (live)" if selected_idx == 0 else "Avg max wind", f"{avg_sel:.1f} km/h", sel_label, ACCENT_RGB),
+        ("Peak wind", f"{peak_sel:.1f} km/h", "highest zone value", ACCENT_RGB),
+        ("24h average", fmt_num(day_means[selected_idx], 1, " km/h"), "mean of hourly forecast", ACCENT_RGB),
+        ("Weak-tree limit", f"{weak_limit:.0f} km/h", "weakest 5% of trees", RGB_STATUS["DANGER"]),
+    ])
+
+    pdf.set_font("Helvetica", "B", 10)
+    pdf.set_text_color(*NAVY)
+    pdf.cell(0, 6, "Key findings", new_x="LMARGIN", new_y="NEXT")
+    pdf.set_font("Helvetica", "", 9)
+    pdf.set_text_color(30, 40, 55)
+    for line in findings:
+        ensure(10)
+        pdf.set_x(12)
+        pdf.multi_cell(186, 5, pdf_safe("- " + line), new_x="LMARGIN", new_y="NEXT")
+
+    # ----- 2. charts -----
+    h2("2. Charts")
+    two_images(
+        chart_status_donut(counts_sel, f"Tree status - {sel_label}"),
+        chart_precincts(scope_df, f"Flagged trees by precinct - {sel_label}"),
+    )
+    short_labels = day_labels
+    two_images(
+        chart_outlook(short_labels, avg_series, peak_series, weak_limit),
+        chart_counts(short_labels, [d["AT RISK"] for d in per_day], [d["DANGER"] for d in per_day]),
+    )
+
+    # ----- 3. outlook table -----
+    h2("3. Now + 6-day outlook")
+    rows = []
+    for i in range(n_days):
+        rows.append([
+            "Now (live)" if i == 0 else day_labels[i],
+            fmt_num(avg_series[i], 1), fmt_num(peak_series[i], 1),
+            f"{per_day[i]['SAFE']:,}", f"{per_day[i]['AT RISK']:,}", f"{per_day[i]['DANGER']:,}",
+        ])
+    table(
+        ["Day", "Avg wind (km/h)", "Peak wind (km/h)", "Safe", "At risk", "Danger"],
+        rows, [36, 34, 34, 28, 29, 29],
+    )
+    pdf.set_font("Helvetica", "I", 7.5)
+    pdf.set_text_color(*GREY)
+    pdf.multi_cell(
+        0, 4,
+        "Now = latest live reading. Forecast days: average = mean of the 24 hourly forecasts, peak = daily maximum; "
+        "tree status for forecast days uses the daily maximum wind.",
+        new_x="LMARGIN", new_y="NEXT",
+    )
+
+    # ----- 4. closest trees -----
+    h2(f"4. Trees closest to their critical wind speed - {sel_label}")
+    top = ranked.head(20)
+    rows = []
+    for _, r in top.iterrows():
+        rows.append([
+            r["Tree ID"], r.get("Precint", "N/A") if pd.notna(r.get("Precint")) else "N/A",
+            str(r.get("Street Name And Number", "N/A"))[:30],
+            fmt_num(r[CRIT_COL], 0), fmt_num(r[f"wind_{selected_idx}"], 1),
+            f"{r['_ratio'] * 100:.0f}%", fmt_num(r.get("Trunk Lean Angle [°]"), 1), r["Status"],
+        ])
+    table(
+        ["Tree ID", "Precinct", "Street", "Critical km/h", "Wind km/h", "% of limit", "Lean deg", "Status"],
+        rows, [18, 22, 52, 20, 19, 19, 18, 22], status_col=7,
+    )
+    n_flag = counts_sel["AT RISK"] + counts_sel["DANGER"]
+    if n_flag > 20:
+        pdf.set_font("Helvetica", "I", 8)
+        pdf.set_text_color(*GREY)
+        pdf.cell(0, 5, pdf_safe(f"Showing 20 of {n_flag:,} flagged trees. Download the CSV for the complete list."),
+                 new_x="LMARGIN", new_y="NEXT")
+
+    # ----- 5. methodology -----
+    h2("5. Data sources, method and limitations")
+    pdf.set_font("Helvetica", "", 8.5)
+    pdf.set_text_color(30, 40, 55)
+    notes = [
+        "Static data: critical wind speed per tree from the Greehill platform export (used as the stability threshold).",
+        "Live and forecast wind: Open-Meteo free weather API, 10 m wind speed in km/h.",
+        "Trees are grouped into grid zones of about 1.1 km; every tree in a zone receives that zone's wind value, so "
+        "results are zone-level estimates, not measurements at each tree.",
+        "Status rules: SAFE below 80% of the tree's critical speed, AT RISK from 80% up to the critical speed, "
+        "DANGER at or above it.",
+        "Forecasts are model output and can change; refresh the dashboard for the latest values.",
+    ]
+    for n in notes:
+        ensure(10)
+        pdf.set_x(12)
+        pdf.multi_cell(186, 4.6, pdf_safe("- " + n), new_x="LMARGIN", new_y="NEXT")
+
     return bytes(pdf.output())
 
 
+# --- UI ---
 st.subheader("Download Report")
-pdf_bytes = generate_pdf_report(filtered_df, selected_label, selected_precincts, status_filter)
-d1, d2, _ = st.columns([1, 1, 3])
-with d1:
-    st.download_button(
-        "📄 PDF Report", data=pdf_bytes,
-        file_name=f"Tree_Risk_Report_{now_my().strftime('%Y%m%d_%H%M')}.pdf",
-        mime="application/pdf",
-    )
-with d2:
+
+# Report covers the chosen precincts/search but ignores the Status filter, so it always shows the full picture
+scope_df = tree_df.copy()
+if search_id:
+    scope_df = scope_df[scope_df["Tree ID"].astype(str).str.contains(search_id, case=False)]
+if selected_precincts:
+    scope_df = scope_df[scope_df["Precint"].isin(selected_precincts)]
+
+b1, b2, b3, _ = st.columns([1.2, 1.2, 1.2, 2.4])
+with b1:
+    if scope_df.empty:
+        st.info("No trees in scope for a report.")
+    elif st.button("📄 Generate PDF report"):
+        with st.spinner("Building report with charts..."):
+            st.session_state["pdf_bytes"] = build_pdf_report(
+                scope_df, weather_lookup, day_labels, selected_idx, selected_precincts, search_id
+            )
+            st.session_state["pdf_name"] = f"Tree_Risk_Report_{now_my().strftime('%Y%m%d_%H%M')}.pdf"
+            st.session_state["pdf_note"] = f"Report ready for {selected_label} · built {now_my().strftime('%H:%M')} MYT"
+with b2:
+    if "pdf_bytes" in st.session_state:
+        st.download_button(
+            "⬇️ Download PDF", data=st.session_state["pdf_bytes"],
+            file_name=st.session_state["pdf_name"], mime="application/pdf",
+        )
+with b3:
     st.download_button(
         "💾 Data as CSV", data=tree_df.to_csv(index=False).encode("utf-8"),
         file_name="Putrajaya_Tree_Status.csv", mime="text/csv",
     )
+if "pdf_note" in st.session_state:
+    st.caption(st.session_state["pdf_note"] + " · press Generate again after changing the day or filters.")
