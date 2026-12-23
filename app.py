@@ -9,6 +9,8 @@ Run with:  streamlit run app.py
 """
 
 import io
+import json
+import os
 import time
 from datetime import datetime, timedelta, timezone
 
@@ -25,6 +27,8 @@ import streamlit as st
 from fpdf import FPDF
 from pyproj import Transformer
 import streamlit.components.v1 as components
+import shapely
+from shapely.geometry import MultiPoint, mapping, shape
 from streamlit_autorefresh import st_autorefresh
 from streamlit_folium import st_folium
 
@@ -37,6 +41,9 @@ YELLOW_THRESHOLD_RATIO = 0.8   # 80-99% of critical speed = AT RISK
 FORECAST_DAYS_AHEAD = 6        # Now + 6 days
 MAX_MARKERS_ON_MAP = 4000
 REFRESH_MINUTES = 15           # Open-Meteo updates current conditions about every 15 min
+BOUNDARY_FILE = "precinct_boundaries.geojson"  # optional official boundaries (WGS84 lon/lat)
+# Border colours avoid red / yellow / green so they never get confused with tree status dots
+PRECINCT_COLORS = ["#00e5ff", "#ff4fd8", "#b794ff", "#ffffff", "#4da3ff", "#ff8fab"]
 
 STATUS_COLORS = {"SAFE": "#1fb85a", "AT RISK": "#f2c200", "DANGER": "#e5393a"}
 STATUS_PRIORITY = {"DANGER": 0, "AT RISK": 1, "SAFE": 2}
@@ -83,6 +90,14 @@ st.markdown(
     .kpi-v {{ font-size: 1.45rem; font-weight: 700; color: #e8f0fb; line-height: 1.25; white-space: nowrap; }}
     .kpi-v small {{ font-size: 0.75rem; font-weight: 500; color: #8fa3bf; }}
     .kpi-s {{ font-size: 0.7rem; color: #8fa3bf; white-space: nowrap; }}
+    .lead-axis {{ position: relative; height: 40px; margin: 0 10px; }}
+    .lead-tick {{ position: absolute; top: 0; transform: translateX(-50%); text-align: center;
+        font-size: 0.72rem; line-height: 1.2; color: #8fa3bf; white-space: nowrap; }}
+    .lead-tick .tk {{ display: block; width: 1px; height: 7px; background: #3a5078; margin: 0 auto 2px auto; }}
+    .lead-tick.sel {{ color: #22b8e0; font-weight: 700; }}
+    .lead-tick.sel .tk {{ background: #22b8e0; width: 2px; height: 9px; }}
+    [data-testid="stSliderTickBar"], [data-testid="stSliderTickBarMin"], [data-testid="stSliderTickBarMax"],
+    [data-testid="stTickBar"], [data-testid="stTickBarMin"], [data-testid="stTickBarMax"] {{ display: none; }}
     .hdr-title {{ font-size: 1.25rem; font-weight: 700; color: #e8f0fb; margin: 0; }}
     .hdr-sub {{ font-family: "Consolas", monospace; font-size: 0.8rem; color: #8fa3bf; margin: 2px 0 0 0; }}
     .lbl {{ font-size: 0.7rem; letter-spacing: 0.08em; color: #8fa3bf; text-transform: uppercase; margin-bottom: 4px; }}
@@ -124,6 +139,49 @@ except FileNotFoundError:
     st.stop()
 
 # ===========================================================
+# PRECINCT BORDERS
+#   1) If precinct_boundaries.geojson exists next to app.py, those official polygons are used.
+#   2) Otherwise an APPROXIMATE outline is drawn around each precinct's trees.
+# ===========================================================
+@st.cache_data
+def load_precinct_borders(pts: pd.DataFrame, file_mtime: float) -> list[dict]:
+    out = []
+    if os.path.exists(BOUNDARY_FILE):
+        with open(BOUNDARY_FILE, encoding="utf-8") as f:
+            gj = json.load(f)
+        name_keys = ("Precint", "PRECINT", "Precinct", "Presint", "PRESINT", "name", "NAME", "Name")
+        for feat in gj.get("features", []):
+            props = feat.get("properties") or {}
+            name = next((str(props[k]) for k in name_keys if props.get(k) not in (None, "")), "Precinct")
+            geom = shape(feat["geometry"])
+            if geom.is_empty:
+                continue
+            rp = geom.representative_point()
+            out.append({"name": name, "geometry": mapping(geom), "lat": rp.y, "lon": rp.x})
+        if out:
+            return out
+
+    concave = getattr(shapely, "concave_hull", None)  # shapely >= 2.0
+    for name, g in pts.dropna(subset=["Precint"]).groupby("Precint"):
+        if len(g) < 3:
+            continue
+        # ignore stray mis-located trees (outer 1% on each side) so one outlier can't stretch the outline
+        lat_lo, lat_hi = g["Latitude"].quantile([0.01, 0.99])
+        lon_lo, lon_hi = g["Longitude"].quantile([0.01, 0.99])
+        g = g[g["Latitude"].between(lat_lo, lat_hi) & g["Longitude"].between(lon_lo, lon_hi)]
+        if len(g) < 3:
+            continue
+        mp = MultiPoint(list(zip(g["Longitude"], g["Latitude"])))
+        hull = concave(mp, ratio=0.3) if concave else mp.convex_hull
+        hull = hull.buffer(0.0004)  # ~40 m so the line sits just outside the outermost trees
+        if hull.is_empty:
+            continue
+        rp = hull.representative_point()
+        out.append({"name": str(name), "geometry": mapping(hull), "lat": rp.y, "lon": rp.x})
+    return out
+
+
+# ===========================================================
 # STEP 2 — Live + 6-day forecast per grid zone (one API call each, cached 1h)
 #    daily index 0 = today, 1..6 = next six days
 # ===========================================================
@@ -152,6 +210,7 @@ def fetch_weather_for_grids(grid_coords: list[tuple[float, float]]) -> dict:
                 "hourly_times": data["hourly"]["time"][:24],
                 "hourly_speeds": data["hourly"]["windspeed_10m"][:24],
                 "hourly_all_speeds": data["hourly"]["windspeed_10m"],
+                "hourly_all_times": data["hourly"]["time"],
                 "daily_times": data["daily"]["time"],
                 "daily_max": data["daily"]["windspeed_10m_max"],
                 "daily_dir": data["daily"]["winddirection_10m_dominant"],
@@ -195,11 +254,51 @@ time_box = st.container()
 daily_dates = sample_weather["daily_times"]
 day_labels = ["Now"] + [pd.to_datetime(d).strftime("%a %d %b") for d in daily_dates[1:]]
 
+# ---------- Auto-play: step the lead-time slider on a timer ----------
+PLAY_SPEEDS = {"Slow (12 s)": 12, "Normal (8 s)": 8, "Fast (5 s)": 5}
+st.sidebar.header("Auto-play")
+speed_choice = st.sidebar.selectbox("Time per day", list(PLAY_SPEEDS), index=1)
+playing = st.session_state.get("playing", False)
+
+if st.session_state.get("lead_time") not in day_labels:  # first run, or the date rolled over
+    st.session_state["lead_time"] = day_labels[0]
+
+if playing:
+    tick = st_autorefresh(interval=PLAY_SPEEDS[speed_choice] * 1000, key="play_tick")
+    if tick > st.session_state.get("last_tick", 0):
+        cur = day_labels.index(st.session_state["lead_time"])
+        st.session_state["lead_time"] = day_labels[(cur + 1) % len(day_labels)]  # day 7 -> back to Now
+    st.session_state["last_tick"] = tick
+else:
+    st.session_state["last_tick"] = 0
+
+
+def _toggle_play():
+    st.session_state["playing"] = not st.session_state.get("playing", False)
+
+
 with time_box:
     st.markdown('<div class="lbl">Lead time</div>', unsafe_allow_html=True)
-    selected_label = st.select_slider(
-        "Lead time", options=day_labels, value=day_labels[0], label_visibility="collapsed"
-    )
+    play_col, slider_col = st.columns([1.3, 8.7])
+    with play_col:
+        st.button("⏸ Pause" if playing else "▶ Play", key="play_btn",
+                  on_click=_toggle_play, use_container_width=True)
+    with slider_col:
+        selected_label = st.select_slider(
+            "Lead time", options=day_labels, key="lead_time", label_visibility="collapsed"
+        )
+        sel_i = day_labels.index(selected_label)
+        n_ticks = len(day_labels)
+        ticks_html = ""
+        for i in range(n_ticks):
+            dt = pd.to_datetime(daily_dates[i])
+            top = "Now" if i == 0 else dt.strftime("%a")
+            ticks_html += (
+                f'<div class="lead-tick{" sel" if i == sel_i else ""}" '
+                f'style="left:{i / (n_ticks - 1) * 100:.3f}%">'
+                f'<span class="tk"></span>{top}<br>{dt.strftime("%d %b")}</div>'
+            )
+        st.markdown(f'<div class="lead-axis">{ticks_html}</div>', unsafe_allow_html=True)
 selected_idx = day_labels.index(selected_label)
 obs_txt = pd.to_datetime(sample_weather["obs_time"]).strftime("%a %d %b %H:%M")
 valid_text = (
@@ -234,6 +333,7 @@ status_filter = st.sidebar.multiselect(
     "Filter by Status", ["SAFE", "AT RISK", "DANGER"], default=["SAFE", "AT RISK", "DANGER"]
 )
 show_wind_arrows = st.sidebar.checkbox("Show wind direction arrows", value=True)
+show_borders = st.sidebar.checkbox("Show precinct borders", value=True)
 if st.sidebar.button("🔄 Refresh live + forecast data"):
     fetch_weather_for_grids.clear()
     st.rerun()
@@ -312,17 +412,19 @@ with main_box:
             unsafe_allow_html=True,
         )
 
+        max_markers = 2000 if playing else MAX_MARKERS_ON_MAP  # lighter map while auto-playing
         map_render_df = filtered_df.copy()
-        if len(map_render_df) > MAX_MARKERS_ON_MAP:
+        if len(map_render_df) > max_markers:
             map_render_df["_priority"] = map_render_df["Status"].map(STATUS_PRIORITY)
             map_render_df = (
                 map_render_df.sort_values("_priority")
                 .groupby("_priority", group_keys=False)
-                .apply(lambda g: g.sample(min(len(g), MAX_MARKERS_ON_MAP // 3), random_state=1))
+                .apply(lambda g: g.sample(min(len(g), max_markers // 3), random_state=1))
             )
             st.caption(
                 f"Map shows {len(map_render_df):,} of {len(filtered_df):,} trees "
                 "(danger / at-risk first). Pick a Precinct in the sidebar to see every tree in an area."
+                + (" Pause auto-play for the fuller map." if playing else "")
             )
 
         if map_render_df.empty:
@@ -344,6 +446,49 @@ with main_box:
                     attr="Esri Dark Gray Canvas", overlay=False, control=False,
                     max_zoom=19, max_native_zoom=16,
                 ).add_to(m)
+
+            if show_borders:
+                border_list = load_precinct_borders(
+                    base_df[["Precint", "Latitude", "Longitude"]],
+                    os.path.getmtime(BOUNDARY_FILE) if os.path.exists(BOUNDARY_FILE) else 0.0,
+                )
+                known = {s.upper() for s in base_df["Precint"].dropna().astype(str).unique()}
+                wanted = {s.upper() for s in selected_precincts}
+                pstats = tree_df.assign(P=tree_df["Precint"].astype(str).str.upper()).groupby(
+                    ["P", "Status"]).size().unstack(fill_value=0)
+                for k, b in enumerate(border_list):
+                    key = b["name"].upper()
+                    if wanted and key in known and key not in wanted:
+                        continue  # a precinct filter is active: only outline the chosen ones
+                    color = PRECINCT_COLORS[k % len(PRECINCT_COLORS)]
+                    if key in pstats.index:
+                        r_ = pstats.loc[key]
+                        tip = (
+                            f"<b>{b['name']}</b><br>{int(r_.sum()):,} trees<br>"
+                            f"At risk: {int(r_.get('AT RISK', 0)):,} · Danger: {int(r_.get('DANGER', 0)):,}"
+                        )
+                    else:
+                        tip = f"<b>{b['name']}</b>"
+                    folium.GeoJson(
+                        {"type": "Feature", "geometry": b["geometry"], "properties": {}},
+                        style_function=lambda _f, c=color: {
+                            "color": c, "weight": 2.2, "fillColor": c, "fillOpacity": 0.06,
+                        },
+                        tooltip=folium.Tooltip(tip, sticky=True),
+                    ).add_to(m)
+                    short = b["name"].upper().replace("PRESINT ", "P").replace("PRECINCT ", "P")
+                    folium.Marker(
+                        location=[b["lat"], b["lon"]],
+                        icon=folium.DivIcon(
+                            html=(
+                                f'<div style="color:{color}; font:700 12px sans-serif; white-space:nowrap; '
+                                f'pointer-events:none; transform:translate(-50%,-50%); '
+                                f'text-shadow:0 0 3px #000, 0 0 3px #000;">{short}</div>'
+                            ),
+                            icon_size=(0, 0),
+                        ),
+                        interactive=False,
+                    ).add_to(m)
 
             wind_label = "Live wind" if selected_idx == 0 else f"Forecast max wind ({selected_label})"
             for _, row in map_render_df.iterrows():
@@ -397,7 +542,7 @@ with main_box:
             st_folium(m, use_container_width=True, height=560, returned_objects=[])
             st.caption(
                 "🟢 Safe   🟡 At Risk (80–99% of critical speed)   🔴 Danger (≥ critical speed)   "
-                "· cyan arrows point the way the wind is blowing."
+                "· cyan arrows point the way the wind is blowing · coloured outlines = precincts (P2 = Presint 2)."
             )
 
     # ---------------- RIGHT: tree detail + warnings ----------------
@@ -447,13 +592,14 @@ with main_box:
                     unsafe_allow_html=True)
 
                 if w:
-                    # --- Hourly (today) ---
-                    st.markdown('<div class="lbl" style="margin-top:10px">Today · hourly wind</div>',
+                    # --- Hourly wind for the selected day (follows the lead-time slider) ---
+                    h_a, h_b = 24 * selected_idx, 24 * (selected_idx + 1)
+                    h_times = w["hourly_all_times"][h_a:h_b]
+                    h_speeds = w["hourly_all_speeds"][h_a:h_b]
+                    hourly_title = "Today" if selected_idx == 0 else selected_label
+                    st.markdown(f'<div class="lbl" style="margin-top:10px">{hourly_title} · hourly wind</div>',
                                 unsafe_allow_html=True)
-                    hdf = pd.DataFrame({
-                        "Time": pd.to_datetime(w["hourly_times"]),
-                        "Wind": w["hourly_speeds"],
-                    })
+                    hdf = pd.DataFrame({"Time": pd.to_datetime(h_times), "Wind": h_speeds})
                     ymax = max(hdf["Wind"].max(), critical) * 1.15
                     area = alt.Chart(hdf).mark_area(
                         opacity=0.45, color=ACCENT, line={"color": ACCENT}
@@ -473,12 +619,14 @@ with main_box:
                         "Day": ["Today"] + [pd.to_datetime(d).strftime("%a %d") for d in w["daily_times"][1:]],
                         "Wind": w["daily_max"],
                     })
+                    ddf["Sel"] = [i == selected_idx for i in range(len(ddf))]
                     ddf["Status"] = np.where(
                         ddf["Wind"] >= critical, "DANGER",
                         np.where(ddf["Wind"] >= YELLOW_THRESHOLD_RATIO * critical, "AT RISK", "SAFE"),
                     )
                     ymax2 = max(ddf["Wind"].max(), critical) * 1.15
                     bars = alt.Chart(ddf).mark_bar().encode(
+                        opacity=alt.condition(alt.datum.Sel, alt.value(1.0), alt.value(0.4)),
                         x=alt.X("Day:N", sort=None, title=None),
                         y=alt.Y("Wind:Q", title="km/h", scale=alt.Scale(domain=[0, ymax2])),
                         color=alt.Color(
