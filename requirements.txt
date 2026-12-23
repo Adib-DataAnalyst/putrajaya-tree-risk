@@ -9,3 +9,4 @@ streamlit-autorefresh
 fpdf2
 altair
 matplotlib
+shapely>=2.0
